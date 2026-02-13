@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: my-config
+  namespace: default
+data:
+  # This is an example ConfigMap
+  # The configmap-updater will add/update keys in this data section
+  INITIAL_KEY: "initial_value"

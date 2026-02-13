@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: configmap-updater
+  namespace: default
+  labels:
+    app: configmap-updater
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: configmap-updater
+  template:
+    metadata:
+      labels:
+        app: configmap-updater
+    spec:
+      serviceAccountName: configmap-updater
+      containers:
+      - name: configmap-updater
+        image: configmap-updater:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: PORT
+          value: "8080"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "128Mi"
+            cpu: "200m"
