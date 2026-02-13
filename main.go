@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,7 +18,11 @@ import (
 )
 
 var (
-	clientset *kubernetes.Clientset
+	clientset       *kubernetes.Clientset
+	configMapName   string
+	configMapNS     string
+	authUsername    string
+	authPassword    string
 	htmlTemplate = `
 <!DOCTYPE html>
 <html>
@@ -25,12 +31,25 @@ var (
     <style>
         body {
             font-family: Arial, sans-serif;
-            max-width: 800px;
+            max-width: 900px;
             margin: 50px auto;
             padding: 20px;
         }
         h1 {
             color: #333;
+        }
+        h2 {
+            color: #555;
+            margin-top: 30px;
+        }
+        .config-info {
+            background-color: #f0f0f0;
+            padding: 15px;
+            border-radius: 4px;
+            margin-bottom: 20px;
+        }
+        .config-info p {
+            margin: 5px 0;
         }
         .form-group {
             margin-bottom: 15px;
@@ -40,16 +59,15 @@ var (
             margin-bottom: 5px;
             font-weight: bold;
         }
-        input[type="text"], textarea {
+        textarea {
             width: 100%;
             padding: 8px;
             border: 1px solid #ddd;
             border-radius: 4px;
             box-sizing: border-box;
-        }
-        textarea {
-            min-height: 150px;
+            min-height: 200px;
             font-family: monospace;
+            font-size: 13px;
         }
         button {
             background-color: #4CAF50;
@@ -83,70 +101,138 @@ var (
             color: #666;
             margin-top: 5px;
         }
+        .current-values {
+            background-color: #f9f9f9;
+            padding: 15px;
+            border-radius: 4px;
+            border: 1px solid #ddd;
+        }
+        .key-value {
+            font-family: monospace;
+            padding: 5px;
+            margin: 5px 0;
+            background-color: #fff;
+            border-left: 3px solid #4CAF50;
+            padding-left: 10px;
+        }
+        .key {
+            font-weight: bold;
+            color: #0066cc;
+        }
+        .api-example {
+            background-color: #f5f5f5;
+            padding: 15px;
+            border-radius: 4px;
+            border-left: 4px solid #4CAF50;
+            overflow-x: auto;
+        }
+        pre {
+            margin: 0;
+            font-size: 13px;
+        }
     </style>
 </head>
 <body>
     <h1>ConfigMap Updater</h1>
-    <p>Update environment variables in a Kubernetes ConfigMap</p>
+
+    <div class="config-info">
+        <p><strong>ConfigMap:</strong> {{.ConfigMap}}</p>
+        <p><strong>Namespace:</strong> {{.Namespace}}</p>
+    </div>
 
     {{if .Message}}
     <div class="message {{.MessageType}}">{{.Message}}</div>
     {{end}}
 
+    {{if .CurrentData}}
+    <h2>Current Values</h2>
+    <div class="current-values">
+        {{if .CurrentData}}
+            {{range .CurrentData}}
+            <div class="key-value">
+                <span class="key">{{.Key}}</span> = {{.Value}}
+            </div>
+            {{end}}
+        {{else}}
+            <p>No data in ConfigMap</p>
+        {{end}}
+    </div>
+    {{end}}
+
+    <h2>Update Values</h2>
     <form method="POST" action="/update">
-        <div class="form-group">
-            <label for="namespace">Namespace:</label>
-            <input type="text" id="namespace" name="namespace" value="{{.Namespace}}" placeholder="default">
-            <div class="help-text">The Kubernetes namespace where the ConfigMap exists</div>
-        </div>
-
-        <div class="form-group">
-            <label for="configmap">ConfigMap Name:</label>
-            <input type="text" id="configmap" name="configmap" value="{{.ConfigMap}}" required>
-            <div class="help-text">Name of the ConfigMap to update</div>
-        </div>
-
         <div class="form-group">
             <label for="data">Environment Variables (KEY=VALUE format, one per line):</label>
             <textarea id="data" name="data" required>{{.Data}}</textarea>
-            <div class="help-text">Example:<br>DATABASE_URL=postgres://localhost:5432/mydb<br>API_KEY=secret123<br>LOG_LEVEL=info</div>
+            <div class="help-text">Enter key-value pairs to add or update. Example:<br>DATABASE_URL=postgres://localhost:5432/mydb<br>API_KEY=secret123<br>LOG_LEVEL=info</div>
         </div>
 
         <button type="submit">Update ConfigMap</button>
     </form>
 
     <h2>API Usage</h2>
-    <p>You can also use curl to update ConfigMaps:</p>
-    <pre>curl -X POST http://localhost:8080/api/update \
+    <p>View current ConfigMap data:</p>
+    <div class="api-example">
+        <pre>curl -u username:password http://localhost:8080/api/data</pre>
+    </div>
+
+    <p>Update ConfigMap via API:</p>
+    <div class="api-example">
+        <pre>curl -u username:password -X POST http://localhost:8080/api/update \
   -H "Content-Type: application/json" \
   -d '{
-    "namespace": "default",
-    "configmap": "my-config",
     "data": {
       "DATABASE_URL": "postgres://localhost:5432/mydb",
       "API_KEY": "secret123"
     }
   }'</pre>
+    </div>
 </body>
 </html>
 `
 )
 
 type UpdateRequest struct {
-	Namespace string            `json:"namespace"`
-	ConfigMap string            `json:"configmap"`
-	Data      map[string]string `json:"data"`
+	Data map[string]string `json:"data"`
+}
+
+type KeyValue struct {
+	Key   string
+	Value string
 }
 
 type PageData struct {
 	Namespace   string
 	ConfigMap   string
 	Data        string
+	CurrentData []KeyValue
 	Message     string
 	MessageType string
 }
 
 func init() {
+	// Read configuration from environment
+	configMapName = os.Getenv("CONFIGMAP_NAME")
+	if configMapName == "" {
+		log.Fatal("CONFIGMAP_NAME environment variable is required")
+	}
+
+	configMapNS = os.Getenv("CONFIGMAP_NAMESPACE")
+	if configMapNS == "" {
+		configMapNS = "default"
+	}
+
+	authUsername = os.Getenv("AUTH_USERNAME")
+	if authUsername == "" {
+		log.Fatal("AUTH_USERNAME environment variable is required")
+	}
+
+	authPassword = os.Getenv("AUTH_PASSWORD")
+	if authPassword == "" {
+		log.Fatal("AUTH_PASSWORD environment variable is required")
+	}
+
+	// Initialize Kubernetes client
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		log.Printf("Failed to get in-cluster config: %v. Trying out-of-cluster config...", err)
@@ -159,12 +245,15 @@ func init() {
 	if err != nil {
 		log.Fatalf("Failed to create Kubernetes client: %v", err)
 	}
+
+	log.Printf("ConfigMap Updater initialized for '%s' in namespace '%s'", configMapName, configMapNS)
 }
 
 func main() {
-	http.HandleFunc("/", handleHome)
-	http.HandleFunc("/update", handleFormUpdate)
-	http.HandleFunc("/api/update", handleAPIUpdate)
+	http.HandleFunc("/", basicAuth(handleHome))
+	http.HandleFunc("/update", basicAuth(handleFormUpdate))
+	http.HandleFunc("/api/data", basicAuth(handleAPIData))
+	http.HandleFunc("/api/update", basicAuth(handleAPIUpdate))
 	http.HandleFunc("/health", handleHealth)
 
 	port := os.Getenv("PORT")
@@ -175,6 +264,30 @@ func main() {
 	log.Printf("Starting ConfigMap Updater on port %s", port)
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
+	}
+}
+
+// basicAuth middleware for HTTP Basic Authentication
+func basicAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		username, password, ok := r.BasicAuth()
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Basic realm="ConfigMap Updater"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		// Use constant time comparison to prevent timing attacks
+		usernameMatch := subtle.ConstantTimeCompare([]byte(username), []byte(authUsername)) == 1
+		passwordMatch := subtle.ConstantTimeCompare([]byte(password), []byte(authPassword)) == 1
+
+		if !usernameMatch || !passwordMatch {
+			w.Header().Set("WWW-Authenticate", `Basic realm="ConfigMap Updater"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		next(w, r)
 	}
 }
 
@@ -190,8 +303,16 @@ func handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Get current ConfigMap data
+	currentData, err := getConfigMapData()
+	if err != nil {
+		log.Printf("Error getting ConfigMap data: %v", err)
+	}
+
 	data := PageData{
-		Namespace: "default",
+		Namespace:   configMapNS,
+		ConfigMap:   configMapName,
+		CurrentData: currentData,
 	}
 	tmpl.Execute(w, data)
 }
@@ -207,11 +328,6 @@ func handleFormUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	namespace := r.FormValue("namespace")
-	if namespace == "" {
-		namespace = "default"
-	}
-	configMapName := r.FormValue("configmap")
 	dataStr := r.FormValue("data")
 
 	// Parse the data field (KEY=VALUE format)
@@ -230,21 +346,47 @@ func handleFormUpdate(w http.ResponseWriter, r *http.Request) {
 		data[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
 	}
 
-	if err := updateConfigMap(namespace, configMapName, data); err != nil {
+	if err := updateConfigMap(data); err != nil {
 		renderError(w, "Failed to update ConfigMap", err)
 		return
 	}
 
+	// Get updated ConfigMap data
+	currentData, _ := getConfigMapData()
+
 	// Success - render page with success message
 	tmpl, _ := template.New("home").Parse(htmlTemplate)
 	pageData := PageData{
-		Namespace:   namespace,
+		Namespace:   configMapNS,
 		ConfigMap:   configMapName,
-		Data:        dataStr,
-		Message:     fmt.Sprintf("Successfully updated ConfigMap '%s' in namespace '%s'", configMapName, namespace),
+		CurrentData: currentData,
+		Message:     fmt.Sprintf("Successfully updated ConfigMap '%s' in namespace '%s'", configMapName, configMapNS),
 		MessageType: "success",
 	}
 	tmpl.Execute(w, pageData)
+}
+
+func handleAPIData(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	ctx := context.Background()
+	configMap, err := clientset.CoreV1().ConfigMaps(configMapNS).Get(ctx, configMapName, metav1.GetOptions{})
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":   "Failed to get ConfigMap",
+			"details": err.Error(),
+		})
+		return
+	}
+
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"namespace": configMapNS,
+		"configmap": configMapName,
+		"data":      configMap.Data,
+	})
 }
 
 func handleAPIUpdate(w http.ResponseWriter, r *http.Request) {
@@ -259,29 +401,20 @@ func handleAPIUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Namespace == "" {
-		req.Namespace = "default"
-	}
-
-	if req.ConfigMap == "" {
-		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "ConfigMap name is required"})
-		return
-	}
-
 	if len(req.Data) == 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "Data is required"})
 		return
 	}
 
-	if err := updateConfigMap(req.Namespace, req.ConfigMap, req.Data); err != nil {
+	if err := updateConfigMap(req.Data); err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to update ConfigMap", "details": err.Error()})
 		return
 	}
 
 	respondJSON(w, http.StatusOK, map[string]string{
 		"message":   "ConfigMap updated successfully",
-		"namespace": req.Namespace,
-		"configmap": req.ConfigMap,
+		"namespace": configMapNS,
+		"configmap": configMapName,
 	})
 }
 
@@ -289,11 +422,31 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]string{"status": "healthy"})
 }
 
-func updateConfigMap(namespace, name string, data map[string]string) error {
+func getConfigMapData() ([]KeyValue, error) {
+	ctx := context.Background()
+	configMap, err := clientset.CoreV1().ConfigMaps(configMapNS).Get(ctx, configMapName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get ConfigMap: %w", err)
+	}
+
+	var result []KeyValue
+	for key, value := range configMap.Data {
+		result = append(result, KeyValue{Key: key, Value: value})
+	}
+
+	// Sort by key for consistent display
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Key < result[j].Key
+	})
+
+	return result, nil
+}
+
+func updateConfigMap(data map[string]string) error {
 	ctx := context.Background()
 
 	// Get the existing ConfigMap
-	configMap, err := clientset.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	configMap, err := clientset.CoreV1().ConfigMaps(configMapNS).Get(ctx, configMapName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to get ConfigMap: %w", err)
 	}
@@ -308,18 +461,22 @@ func updateConfigMap(namespace, name string, data map[string]string) error {
 	}
 
 	// Update the ConfigMap
-	_, err = clientset.CoreV1().ConfigMaps(namespace).Update(ctx, configMap, metav1.UpdateOptions{})
+	_, err = clientset.CoreV1().ConfigMaps(configMapNS).Update(ctx, configMap, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to update ConfigMap: %w", err)
 	}
 
-	log.Printf("Successfully updated ConfigMap '%s' in namespace '%s' with %d keys", name, namespace, len(data))
+	log.Printf("Successfully updated ConfigMap '%s' in namespace '%s' with %d keys", configMapName, configMapNS, len(data))
 	return nil
 }
 
 func renderError(w http.ResponseWriter, message string, err error) {
 	tmpl, _ := template.New("home").Parse(htmlTemplate)
+	currentData, _ := getConfigMapData()
 	pageData := PageData{
+		Namespace:   configMapNS,
+		ConfigMap:   configMapName,
+		CurrentData: currentData,
 		Message:     fmt.Sprintf("%s: %v", message, err),
 		MessageType: "error",
 	}
